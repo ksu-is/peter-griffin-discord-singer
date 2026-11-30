@@ -97,3 +97,4 @@ bot inside the container.
 ## Commands
 - !play <youtube url> : converts the youtube video to sound like Peter Griffin and play the song in the voice channel of the user. Will also add songs to the queue to be converted if there is already a song playing.
 - !skip : skips the song currently playing and goes to the next in queue.
+- !stop : stops any songs playing, clears the queue, and disconnects Peter from voice channel.
