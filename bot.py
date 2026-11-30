@@ -210,6 +210,7 @@ class RVCQueueItem:
     url: str
     voice_channel: discord.VoiceChannel
     converted_audio: Optional[Path] = None
+    generation: int = 0
 
 
 class GuildPlaybackState:
@@ -223,6 +224,7 @@ class GuildPlaybackState:
         self.current_finished.set()
         self.alone_since = None
         self.voice_monitor_task = None
+        self.playback_generation = 0
 
 
 guild_playback_states = {}
@@ -541,9 +543,15 @@ async def convert_guild_queue(guild, state):
                 item.converted_audio = await convert_youtube_with_rvc(
                     item.url, item.response
                 )
+            if item.generation != state.playback_generation:
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
             await item.response.edit(
                 content="Conversion finished. Waiting for the current track to finish."
             )
+            if item.generation != state.playback_generation:
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
             await state.ready_queue.put(item)
         except (RVCError, OSError) as error:
             print(f"RVC playback request failed: {error!r}")
@@ -585,13 +593,29 @@ async def play_guild_queue(guild, state):
     while True:
         item = await state.ready_queue.get()
         try:
+            if item.generation != state.playback_generation:
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
+
             voice_client = await connect_guild_voice(guild, state, item)
+            if item.generation != state.playback_generation:
+                if voice_client.is_connected():
+                    await voice_client.disconnect()
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
+
             if voice_client.is_playing() or voice_client.is_paused():
                 if not state.current_finished.is_set():
                     await state.current_finished.wait()
                 else:
                     while voice_client.is_playing() or voice_client.is_paused():
                         await asyncio.sleep(0.1)
+
+            if item.generation != state.playback_generation:
+                if voice_client.is_connected():
+                    await voice_client.disconnect()
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
 
             source = discord.FFmpegPCMAudio(
                 str(item.converted_audio),
@@ -687,6 +711,7 @@ async def play_from_message(message, url):
     url = normalize_youtube_url(url)
 
     state = get_guild_playback_state(guild)
+    generation = state.playback_generation
     response = await message.reply(
         "Your track was added to the queue. Conversion will run while other "
         "tracks are playing."
@@ -697,6 +722,7 @@ async def play_from_message(message, url):
             response=response,
             url=url,
             voice_channel=voice_state.channel,
+            generation=generation,
         )
     )
 
@@ -716,6 +742,46 @@ async def skip_from_message(message):
 
     voice_client.stop()
     await message.reply("Skipped the current track.")
+
+
+async def stop_from_message(message):
+    guild = message.guild
+    if guild is None:
+        await message.reply("Use `!stop` in a server.")
+        return
+
+    state = guild_playback_states.get(guild.id)
+    pending_items = []
+    if state is not None:
+        state.playback_generation += 1
+        for queue in (state.conversion_queue, state.ready_queue):
+            while True:
+                try:
+                    item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                queue.task_done()
+                pending_items.append(item)
+
+    voice_client = guild.voice_client
+    is_connected = voice_client is not None and voice_client.is_connected()
+    if is_connected:
+        await voice_client.disconnect()
+    if state is not None:
+        state.voice_client = None
+
+    if is_connected:
+        await message.reply(
+            "Stopped playback, cleared queued tracks, and disconnected Peter "
+            "from the voice channel."
+        )
+    else:
+        await message.reply(
+            "Cleared queued tracks. Peter isn't connected to a voice channel."
+        )
+
+    for item in pending_items:
+        await item.response.edit(content="Cancelled because `!stop` was used.")
 
 
 async def play_nggyu_from_message(message):
@@ -914,6 +980,13 @@ async def on_message(message):
             await message.reply("Usage: `!skip`")
         else:
             await skip_from_message(message)
+        return
+
+    if command_parts and command_parts[0].casefold() == "!stop":
+        if len(command_parts) > 1:
+            await message.reply("Usage: `!stop`")
+        else:
+            await stop_from_message(message)
         return
 
     if command_parts and command_parts[0].casefold() == "!play":
