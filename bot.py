@@ -701,6 +701,23 @@ async def play_from_message(message, url):
     )
 
 
+async def skip_from_message(message):
+    guild = message.guild
+    if guild is None:
+        await message.reply("Use `!skip` in a server.")
+        return
+
+    voice_client = guild.voice_client
+    if voice_client is None or not (
+        voice_client.is_playing() or voice_client.is_paused()
+    ):
+        await message.reply("Nothing is playing right now.")
+        return
+
+    voice_client.stop()
+    await message.reply("Skipped the current track.")
+
+
 async def play_nggyu_from_message(message):
     guild = message.guild
     member = message.author
@@ -890,6 +907,13 @@ async def on_message(message):
             await message.reply("Usage: `!nggyu`")
         else:
             await play_nggyu_from_message(message)
+        return
+
+    if command_parts and command_parts[0].casefold() == "!skip":
+        if len(command_parts) > 1:
+            await message.reply("Usage: `!skip`")
+        else:
+            await skip_from_message(message)
         return
 
     if command_parts and command_parts[0].casefold() == "!play":
