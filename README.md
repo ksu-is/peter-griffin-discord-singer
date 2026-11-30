@@ -10,6 +10,7 @@ audio files, or credentials.
 - Windows 10 or 11, 64-bit
 - Python 3.9 (64-bit)
 - A Discord bot token
+- Nvidia GPU with CUDA cores for conversion
 - For `!play`: a separately installed and configured RVC-discord instance,
   its model assets, FFmpeg, and SoX
 
