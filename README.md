@@ -1,4 +1,4 @@
-# Peter Griffin Discord Bot - Windows Transfer
+# Peter Griffin Discord Bot
 
 This bundle includes the bot, the locally modified RVC-discord pipeline, the
 Peter Griffin model, and the RVC auxiliary models. It intentionally excludes
