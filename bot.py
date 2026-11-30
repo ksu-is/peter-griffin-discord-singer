@@ -217,6 +217,11 @@ class GuildPlaybackState:
     def __init__(self):
         self.conversion_queue = asyncio.Queue()
         self.ready_queue = asyncio.Queue()
+        self.waiting_to_convert = []
+        self.waiting_to_play = []
+        self.current_conversion = None
+        self.current_ready_item = None
+        self.current_playback = None
         self.conversion_task = None
         self.playback_task = None
         self.voice_client = None
@@ -535,7 +540,13 @@ def get_guild_playback_state(guild):
 async def convert_guild_queue(guild, state):
     while True:
         item = await state.conversion_queue.get()
+        state.waiting_to_convert.remove(item)
+        state.current_conversion = item
         try:
+            if item.generation != state.playback_generation:
+                await item.response.edit(content="Cancelled because `!stop` was used.")
+                continue
+
             await item.response.edit(
                 content="Converting this track with the Peter Griffin RVC model..."
             )
@@ -552,6 +563,7 @@ async def convert_guild_queue(guild, state):
             if item.generation != state.playback_generation:
                 await item.response.edit(content="Cancelled because `!stop` was used.")
                 continue
+            state.waiting_to_play.append(item)
             await state.ready_queue.put(item)
         except (RVCError, OSError) as error:
             print(f"RVC playback request failed: {error!r}")
@@ -561,6 +573,8 @@ async def convert_guild_queue(guild, state):
                 content="RVC conversion timed out. Please try a shorter track."
             )
         finally:
+            if state.current_conversion is item:
+                state.current_conversion = None
             state.conversion_queue.task_done()
 
 
@@ -593,6 +607,8 @@ async def play_guild_queue(guild, state):
     while True:
         item = await state.ready_queue.get()
         try:
+            state.waiting_to_play.remove(item)
+            state.current_ready_item = item
             if item.generation != state.playback_generation:
                 await item.response.edit(content="Cancelled because `!stop` was used.")
                 continue
@@ -624,6 +640,8 @@ async def play_guild_queue(guild, state):
             )
             finished = asyncio.Event()
             state.current_finished = finished
+            state.current_ready_item = None
+            state.current_playback = item
 
             def report_playback_result(error):
                 if error is not None:
@@ -636,11 +654,19 @@ async def play_guild_queue(guild, state):
                         item.message.channel.send(message),
                         client.loop,
                     )
-                client.loop.call_soon_threadsafe(finished.set)
+
+                def mark_playback_finished():
+                    if state.current_playback is item:
+                        state.current_playback = None
+                    finished.set()
+
+                client.loop.call_soon_threadsafe(mark_playback_finished)
 
             try:
                 voice_client.play(source, after=report_playback_result)
             except (discord.ClientException, OSError) as error:
+                if state.current_playback is item:
+                    state.current_playback = None
                 source.cleanup()
                 raise RVCError(
                     f"Playback startup failed ({type(error).__name__}): {error}"
@@ -658,6 +684,8 @@ async def play_guild_queue(guild, state):
             print(f"RVC playback request failed: {error!r}")
             await item.response.edit(content=f"I couldn't play this track: {error}")
         finally:
+            if state.current_ready_item is item:
+                state.current_ready_item = None
             state.ready_queue.task_done()
 
 
@@ -716,15 +744,79 @@ async def play_from_message(message, url):
         "Your track was added to the queue. Conversion will run while other "
         "tracks are playing."
     )
-    await state.conversion_queue.put(
-        RVCQueueItem(
-            message=message,
-            response=response,
-            url=url,
-            voice_channel=voice_state.channel,
-            generation=generation,
-        )
+    item = RVCQueueItem(
+        message=message,
+        response=response,
+        url=url,
+        voice_channel=voice_state.channel,
+        generation=generation,
     )
+    state.waiting_to_convert.append(item)
+    await state.conversion_queue.put(item)
+
+
+def get_queue_item_label(item):
+    if item.converted_audio is not None:
+        return item.converted_audio.stem
+    return item.url
+
+
+async def queue_from_message(message):
+    guild = message.guild
+    if guild is None:
+        await message.reply("Use `!queue` in a server.")
+        return
+
+    state = guild_playback_states.get(guild.id)
+    if state is None:
+        await message.reply("The queue is empty.")
+        return
+
+    entries = []
+    voice_client = guild.voice_client
+    if (
+        state.current_playback is not None
+        and voice_client is not None
+        and (voice_client.is_playing() or voice_client.is_paused())
+    ):
+        entries.append(("Playing", state.current_playback))
+
+    if state.current_ready_item is not None:
+        entries.append(("Waiting to play", state.current_ready_item))
+
+    if state.current_conversion is not None:
+        status = (
+            "Converting"
+            if state.current_conversion.generation == state.playback_generation
+            else "Cancelling conversion"
+        )
+        entries.append((status, state.current_conversion))
+
+    entries.extend(("Waiting to play", item) for item in state.waiting_to_play)
+    entries.extend(
+        ("Waiting to convert", item) for item in state.waiting_to_convert
+    )
+
+    if not entries:
+        await message.reply("The queue is empty.")
+        return
+
+    chunks = []
+    chunk = "**Peter's queue**"
+    for status, item in entries:
+        label = " ".join(get_queue_item_label(item).split())
+        if len(label) > 1500:
+            label = label[:1497] + "..."
+        line = f"**{status}:** {label}"
+        if len(chunk) + len(line) + 1 > 1900:
+            chunks.append(chunk)
+            chunk = "**Peter's queue (continued)**"
+        chunk += f"\n{line}"
+    chunks.append(chunk)
+
+    await message.reply(chunks[0])
+    for chunk in chunks[1:]:
+        await message.channel.send(chunk)
 
 
 async def skip_from_message(message):
@@ -762,6 +854,10 @@ async def stop_from_message(message):
                     break
                 queue.task_done()
                 pending_items.append(item)
+        state.waiting_to_convert.clear()
+        state.waiting_to_play.clear()
+        state.current_ready_item = None
+        state.current_playback = None
 
     voice_client = guild.voice_client
     is_connected = voice_client is not None and voice_client.is_connected()
@@ -987,6 +1083,13 @@ async def on_message(message):
             await message.reply("Usage: `!stop`")
         else:
             await stop_from_message(message)
+        return
+
+    if command_parts and command_parts[0].casefold() == "!queue":
+        if len(command_parts) > 1:
+            await message.reply("Usage: `!queue`")
+        else:
+            await queue_from_message(message)
         return
 
     if command_parts and command_parts[0].casefold() == "!play":

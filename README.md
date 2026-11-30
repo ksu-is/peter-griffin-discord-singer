@@ -1,4 +1,4 @@
-# Peter Griffin Discord Bot
+# Peter Griffin Discord Bot - Windows Transfer
 
 This bundle includes the bot, the locally modified RVC-discord pipeline, the
 Peter Griffin model, and the RVC auxiliary models. It intentionally excludes
@@ -69,6 +69,10 @@ several minutes; the bot reports stages and estimated progress and times out
 after 45 minutes. Stop any other instance using the same bot token before
 starting this one.
 
+Use `!queue` to see which songs are playing, converting, or waiting to be
+converted or played. Use `!skip` to skip the current song, or `!stop` to stop
+playback, clear the queue, and disconnect Peter from voice.
+
 ## Run with Docker Desktop
 
 Docker Desktop for Windows must use the WSL 2 Linux engine. Install a current
@@ -93,8 +97,3 @@ Desktop's **Containers** view. Stop it with `docker compose down`. Converted
 tracks are saved in `RVC-discord\song_output` on the host. The Compose
 configuration supplies the Linux paths and Python executable expected by the
 bot inside the container.
-
-## Commands
-- !play <youtube url> : converts the youtube video to sound like Peter Griffin and play the song in the voice channel of the user. Will also add songs to the queue to be converted if there is already a song playing.
-- !skip : skips the song currently playing and goes to the next in queue.
-- !stop : stops any songs playing, clears the queue, and disconnects Peter from voice channel.
