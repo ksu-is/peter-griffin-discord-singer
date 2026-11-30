@@ -1,7 +1,7 @@
-# Discord Bot
+# Peter Griffin Discord Bot
 
 A Python Discord bot with message responses, voice diagnostics, test audio,
-and optional YouTube-to-RVC voice conversion. This repository contains the bot
+and YouTube-to-RVC voice conversion. This repository contains the bot
 source and dependency list; it does not include RVC source code, model files,
 audio files, or credentials.
 
@@ -53,26 +53,4 @@ with this repository.
   model. Use only media you have the right to access and transform.
 - `!testaudio` plays a short test tone.
 - `!voicecheck` reports voice connection diagnostics.
-- `!nggyu` plays a local WAV file if it is present in the bot owner's Downloads
-  folder. That file is not included in this repository.
 
-## Upload this project to GitHub
-
-Create an empty repository on GitHub (do not initialize it with another
-README), then run these commands from this folder. The local Git repository is
-already initialized. Replace the URL with your repository's HTTPS URL:
-
-```powershell
-git add .gitignore README.md bot.py requirements.txt .env.example
-git status --short
-```
-
-Review the staged files before continuing. `.env` must not appear in the
-staged list. Then push:
-
-```powershell
-git commit -m "Initial bot source"
-git branch -M main
-git remote add origin https://github.com/YOUR-USERNAME/YOUR-REPOSITORY.git
-git push -u origin main
-```
