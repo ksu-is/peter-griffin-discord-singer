@@ -72,8 +72,8 @@ as the bot interpreter. Start the bot from PowerShell:
 
 Use `!play <YouTube URL>` in Discord. Conversion is offline and may take
 several minutes; the bot reports stages and estimated progress and times out
-after 45 minutes. Stop any other instance using the same bot token before
-starting this one.
+after 45 minutes. Use `!pause` to pause playback and `!resume` to continue.
+Stop any other instance using the same bot token before starting this one.
 
 You can also upload a `.mp3` or `.wav` file in a server text channel; it will
 be queued and converted like a YouTube link. Uploads are limited to 25 MiB.
@@ -81,6 +81,7 @@ be queued and converted like a YouTube link. Uploads are limited to 25 MiB.
 Use `!queue` to see which songs are playing, converting, or waiting to be
 converted or played. Use `!skip` to skip the current song, or `!stop` to stop
 playback, clear the queue, and disconnect Peter from voice.
+Use `!pause` to pause the current song and `!resume` to continue it.
 
 ## Run with Docker Desktop
 

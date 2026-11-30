@@ -884,7 +884,8 @@ async def queue_from_message(message):
         and voice_client is not None
         and (voice_client.is_playing() or voice_client.is_paused())
     ):
-        entries.append(("Playing", state.current_playback))
+        status = "Paused" if voice_client.is_paused() else "Playing"
+        entries.append((status, state.current_playback))
 
     if state.current_ready_item is not None:
         entries.append(("Waiting to play", state.current_ready_item))
@@ -945,6 +946,48 @@ async def skip_from_message(message):
 
     voice_client.stop()
     await message.reply("Skipped the current track.")
+
+
+async def pause_from_message(message):
+    guild = message.guild
+    if guild is None:
+        await message.reply("Use `!pause` in a server.")
+        return
+
+    voice_client = guild.voice_client
+    if voice_client is None or not voice_client.is_connected():
+        await message.reply("Peter isn't connected to a voice channel.")
+        return
+    if voice_client.is_paused():
+        await message.reply("Playback is already paused. Use `!resume` to continue.")
+        return
+    if not voice_client.is_playing():
+        await message.reply("Nothing is playing right now.")
+        return
+
+    voice_client.pause()
+    await message.reply("Paused playback. Use `!resume` to continue.")
+
+
+async def resume_from_message(message):
+    guild = message.guild
+    if guild is None:
+        await message.reply("Use `!resume` in a server to continue playback.")
+        return
+
+    voice_client = guild.voice_client
+    if voice_client is None or not voice_client.is_connected():
+        await message.reply("Peter isn't connected to a voice channel.")
+        return
+    if voice_client.is_playing():
+        await message.reply("Playback is already playing.")
+        return
+    if not voice_client.is_paused():
+        await message.reply("Nothing is paused right now.")
+        return
+
+    voice_client.resume()
+    await message.reply("Resumed playback.")
 
 
 async def stop_from_message(message):
@@ -1203,6 +1246,20 @@ async def on_message(message):
             await stop_from_message(message)
         return
 
+    if command_parts and command_parts[0].casefold() == "!pause":
+        if len(command_parts) > 1:
+            await message.reply("Usage: `!pause`")
+        else:
+            await pause_from_message(message)
+        return
+
+    if command_parts and command_parts[0].casefold() == "!resume":
+        if len(command_parts) > 1:
+            await message.reply("Usage: `!resume`")
+        else:
+            await resume_from_message(message)
+        return
+
     if command_parts and command_parts[0].casefold() == "!queue":
         if len(command_parts) > 1:
             await message.reply("Usage: `!queue`")
@@ -1217,9 +1274,12 @@ async def on_message(message):
                     message,
                     audio_attachments,
                 )
+            elif message.attachments:
+                await message.reply("Only `.mp3` and `.wav` files are supported.")
             else:
                 await message.reply(
-                    "Usage: `!play <YouTube URL>` or attach an `.mp3`/`.wav` file."
+                    "Usage: `!play <YouTube URL>` or attach an `.mp3`/`.wav` "
+                    "file. Use `!resume` to continue paused playback."
                 )
         else:
             await play_from_message(message, command_parts[1].strip())
