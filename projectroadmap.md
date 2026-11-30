@@ -11,7 +11,7 @@
   - **Assigned:** Mason
 - [X] **Evaluate MusicBot**
   - **Task:** Find [MusicBot](https://github.com/repos) (by Just-Some_Bots) and evaluate it; test core elements for stable audio playback and queue management, documenting setup steps.
-  - **Assigned:** Team
+  - **Assigned:** Mason
 
 ### Future Tasks & Implementation Steps
 - [X] **Step 1:** Set up the Python environment and test the vocal separation model locally. *(Assigned: Mason)*
