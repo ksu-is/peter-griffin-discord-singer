@@ -1,0 +1,10 @@
+.env
+.venv/
+RVC-discord/.venv/
+RVC-discord/song_output/
+.vscode/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.log
+.git/

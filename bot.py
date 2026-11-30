@@ -11,8 +11,10 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import discord
 from dotenv import load_dotenv
@@ -25,6 +27,8 @@ intents.members = True
 
 client = discord.Client(intents=intents)
 RVC_CONVERSION_LOCK = asyncio.Lock()
+VOICE_ALONE_TIMEOUT_SECONDS = 15 * 60
+VOICE_MONITOR_INTERVAL_SECONDS = 30
 NGGYU_AUDIO_FILE = (
     Path.home()
     / "Downloads"
@@ -152,20 +156,76 @@ gateway_logger.addFilter(DaveHandshakeFilter())
 
 
 def is_youtube_url(url):
+    return normalize_youtube_url(url) is not None
+
+
+def normalize_youtube_url(url):
+    if not isinstance(url, str):
+        return None
+
+    url = url.strip().strip("<>")
+    if not url:
+        return None
+    if "://" not in url:
+        url = "https://" + url
+
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
     except ValueError:
-        return False
-    return (
-        parsed.scheme in {"http", "https"}
-        and hostname is not None
-        and hostname.casefold() in YOUTUBE_HOSTS
-    )
+        return None
+
+    if parsed.scheme not in {"http", "https"} or hostname is None:
+        return None
+
+    hostname = hostname.casefold()
+    if hostname not in YOUTUBE_HOSTS:
+        return None
+
+    video_id = None
+    path_parts = [part for part in parsed.path.split("/") if part]
+
+    if hostname == "youtu.be":
+        if path_parts:
+            video_id = path_parts[0]
+    elif parsed.path == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [None])[0]
+    elif len(path_parts) >= 2 and path_parts[0] in {"embed", "v", "shorts", "live"}:
+        video_id = path_parts[1]
+
+    if not video_id:
+        return None
+
+    return f"https://www.youtube.com/watch?v={video_id}"
 
 
 class RVCError(Exception):
     pass
+
+
+@dataclass
+class RVCQueueItem:
+    message: discord.Message
+    response: discord.Message
+    url: str
+    voice_channel: discord.VoiceChannel
+    converted_audio: Optional[Path] = None
+
+
+class GuildPlaybackState:
+    def __init__(self):
+        self.conversion_queue = asyncio.Queue()
+        self.ready_queue = asyncio.Queue()
+        self.conversion_task = None
+        self.playback_task = None
+        self.voice_client = None
+        self.current_finished = asyncio.Event()
+        self.current_finished.set()
+        self.alone_since = None
+        self.voice_monitor_task = None
+
+
+guild_playback_states = {}
 
 
 def get_rvc_settings():
@@ -246,12 +306,9 @@ async def convert_youtube_with_rvc(url, progress_message):
             + ", ".join(missing_assets)
             + ". Run src/download_models.py in the RVC-discord folder."
         )
-    parsed_url = urlparse(url)
-    netloc = parsed_url.netloc
-    if parsed_url.hostname and parsed_url.hostname.casefold() == "m.youtube.com":
-        netloc = netloc.replace(parsed_url.hostname, "www.youtube.com")
-    if parsed_url.scheme != "https" or netloc != parsed_url.netloc:
-        url = parsed_url._replace(scheme="https", netloc=netloc).geturl()
+    normalized_url = normalize_youtube_url(url)
+    if normalized_url is not None:
+        url = normalized_url
 
     command = [
         str(python_path),
@@ -462,6 +519,156 @@ async def on_ready():
     print(f"We have logged in as {client.user}")
 
 
+def get_guild_playback_state(guild):
+    state = guild_playback_states.get(guild.id)
+    if state is None:
+        state = GuildPlaybackState()
+        guild_playback_states[guild.id] = state
+        state.conversion_task = asyncio.create_task(convert_guild_queue(guild, state))
+        state.playback_task = asyncio.create_task(play_guild_queue(guild, state))
+        state.voice_monitor_task = asyncio.create_task(monitor_guild_voice(guild, state))
+    return state
+
+
+async def convert_guild_queue(guild, state):
+    while True:
+        item = await state.conversion_queue.get()
+        try:
+            await item.response.edit(
+                content="Converting this track with the Peter Griffin RVC model..."
+            )
+            async with RVC_CONVERSION_LOCK:
+                item.converted_audio = await convert_youtube_with_rvc(
+                    item.url, item.response
+                )
+            await item.response.edit(
+                content="Conversion finished. Waiting for the current track to finish."
+            )
+            await state.ready_queue.put(item)
+        except (RVCError, OSError) as error:
+            print(f"RVC playback request failed: {error!r}")
+            await item.response.edit(content=f"I couldn't convert this track: {error}")
+        except asyncio.TimeoutError:
+            await item.response.edit(
+                content="RVC conversion timed out. Please try a shorter track."
+            )
+        finally:
+            state.conversion_queue.task_done()
+
+
+async def connect_guild_voice(guild, state, item):
+    voice_client = guild.voice_client
+    try:
+        if voice_client is None:
+            voice_client = await item.voice_channel.connect()
+        elif voice_client.channel != item.voice_channel:
+            if voice_client.is_playing() or voice_client.is_paused():
+                raise discord.ClientException(
+                    "The bot is already playing in another voice channel."
+                )
+            await voice_client.move_to(item.voice_channel)
+    except RuntimeError:
+        raise RVCError(
+            "Discord voice support is unavailable. Reinstall the requirements "
+            "and restart the bot."
+        )
+    except (discord.ClientException, discord.Forbidden, discord.HTTPException, OSError):
+        raise RVCError(
+            "I couldn't join that voice channel. Check that I have Connect and "
+            "Speak permissions."
+        )
+    state.voice_client = voice_client
+    return voice_client
+
+
+async def play_guild_queue(guild, state):
+    while True:
+        item = await state.ready_queue.get()
+        try:
+            voice_client = await connect_guild_voice(guild, state, item)
+            if voice_client.is_playing() or voice_client.is_paused():
+                if not state.current_finished.is_set():
+                    await state.current_finished.wait()
+                else:
+                    while voice_client.is_playing() or voice_client.is_paused():
+                        await asyncio.sleep(0.1)
+
+            source = discord.FFmpegPCMAudio(
+                str(item.converted_audio),
+                executable=get_ffmpeg_exe(),
+                options="-vn",
+            )
+            finished = asyncio.Event()
+            state.current_finished = finished
+
+            def report_playback_result(error):
+                if error is not None:
+                    print(f"Playback failed: {error!r}")
+                    message = (
+                        "Playback stopped because the audio stream failed. "
+                        "Check the bot console for details."
+                    )
+                    asyncio.run_coroutine_threadsafe(
+                        item.message.channel.send(message),
+                        client.loop,
+                    )
+                client.loop.call_soon_threadsafe(finished.set)
+
+            try:
+                voice_client.play(source, after=report_playback_result)
+            except (discord.ClientException, OSError) as error:
+                source.cleanup()
+                raise RVCError(
+                    f"Playback startup failed ({type(error).__name__}): {error}"
+                )
+
+            _, _, model_name = get_rvc_settings()
+            model_suffix = f" ({model_name} Ver)"
+            title = item.converted_audio.stem
+            if title.endswith(model_suffix):
+                title = title[:-len(model_suffix)]
+            await item.response.edit(
+                content=f"Now playing **{title}** with {model_name} RVC conversion."
+            )
+        except (RVCError, OSError) as error:
+            print(f"RVC playback request failed: {error!r}")
+            await item.response.edit(content=f"I couldn't play this track: {error}")
+        finally:
+            state.ready_queue.task_done()
+
+
+async def monitor_guild_voice(guild, state):
+    while True:
+        await asyncio.sleep(VOICE_MONITOR_INTERVAL_SECONDS)
+        voice_client = guild.voice_client
+        if voice_client is None or not voice_client.is_connected():
+            state.alone_since = None
+            continue
+
+        has_human_listener = any(
+            member != guild.me and not member.bot
+            for member in voice_client.channel.members
+        )
+        if has_human_listener:
+            state.alone_since = None
+            continue
+
+        if state.alone_since is None:
+            state.alone_since = time.monotonic()
+            continue
+
+        if time.monotonic() - state.alone_since < VOICE_ALONE_TIMEOUT_SECONDS:
+            continue
+
+        print(
+            f"Leaving {guild.name} voice channel after "
+            f"{VOICE_ALONE_TIMEOUT_SECONDS // 60} minutes alone."
+        )
+        await voice_client.disconnect()
+        state.voice_client = None
+        state.alone_since = None
+
+
 async def play_from_message(message, url):
     guild = message.guild
     member = message.author
@@ -477,92 +684,20 @@ async def play_from_message(message, url):
     if not is_youtube_url(url):
         await message.reply("Please provide a valid YouTube video URL.")
         return
+    url = normalize_youtube_url(url)
 
+    state = get_guild_playback_state(guild)
     response = await message.reply(
-        "Converting this track with the Peter Griffin RVC model. "
-        "This can take a few minutes."
+        "Your track was added to the queue. Conversion will run while other "
+        "tracks are playing."
     )
-    try:
-        if RVC_CONVERSION_LOCK.locked():
-            await response.edit(
-                content="Another RVC conversion is running; this track is queued."
-            )
-        async with RVC_CONVERSION_LOCK:
-            await response.edit(
-                content="Converting this track with the Peter Griffin RVC model..."
-            )
-            converted_audio = await convert_youtube_with_rvc(url, response)
-    except (RVCError, OSError) as error:
-        print(f"RVC playback request failed: {error!r}")
-        await response.edit(content=f"I couldn't convert this track: {error}")
-        return
-    except asyncio.TimeoutError:
-        await response.edit(content="RVC conversion timed out. Please try a shorter track.")
-        return
-
-    voice_client = guild.voice_client
-    try:
-        if voice_client is None:
-            voice_client = await voice_state.channel.connect()
-        elif voice_client.channel != voice_state.channel:
-            await voice_client.move_to(voice_state.channel)
-    except RuntimeError:
-        await response.edit(
-            content=(
-                "Discord voice support is unavailable. Reinstall the requirements "
-                "and restart the bot."
-            )
+    await state.conversion_queue.put(
+        RVCQueueItem(
+            message=message,
+            response=response,
+            url=url,
+            voice_channel=voice_state.channel,
         )
-        return
-    except (discord.ClientException, discord.Forbidden, discord.HTTPException, OSError):
-        await response.edit(
-            content=(
-                "I couldn't join that voice channel. Check that I have Connect and "
-                "Speak permissions."
-            )
-        )
-        return
-
-    source = None
-    try:
-        source = discord.FFmpegPCMAudio(
-            str(converted_audio),
-            executable=get_ffmpeg_exe(),
-            options="-vn",
-        )
-        if voice_client.is_playing() or voice_client.is_paused():
-            voice_client.stop()
-
-        def report_playback_error(error):
-            if error is None:
-                return
-
-            print(f"Playback failed: {error!r}")
-            asyncio.run_coroutine_threadsafe(
-                message.channel.send(
-                    "Playback stopped because the audio stream failed. "
-                    "Check the bot console for details."
-                ),
-                client.loop,
-            )
-
-        voice_client.play(source, after=report_playback_error)
-    except (discord.ClientException, OSError) as error:
-        if source is not None:
-            source.cleanup()
-        print(f"Playback startup failed ({type(error).__name__}): {error}")
-        await response.edit(
-            content=f"Playback startup failed ({type(error).__name__}): {error}"
-        )
-        return
-
-    _, _, model_name = get_rvc_settings()
-    model_suffix = f" ({model_name} Ver)"
-    title = converted_audio.stem
-    if title.endswith(model_suffix):
-        title = title[:-len(model_suffix)]
-    await response.edit(
-        content=f"Now playing **{title}** with {model_name} RVC conversion."
     )
 
 
@@ -577,6 +712,8 @@ async def play_nggyu_from_message(message):
     if voice_state is None or voice_state.channel is None:
         await message.reply("Join a voice channel first, then use `!nggyu`.")
         return
+
+    get_guild_playback_state(guild)
 
     if not NGGYU_AUDIO_FILE.is_file():
         await message.reply("I couldn't find the licensed WAV file in your Downloads folder.")
@@ -653,6 +790,8 @@ async def play_test_tone(message):
     if voice_state is None or voice_state.channel is None:
         await message.reply("Join a voice channel first, then use `!testaudio`.")
         return
+
+    get_guild_playback_state(guild)
 
     voice_client = guild.voice_client
     try:

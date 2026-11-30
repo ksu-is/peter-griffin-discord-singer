@@ -1,0 +1,14 @@
+services:
+  peter-griffin-bot:
+    build: .
+    gpus: all
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      RVC_DISCORD_DIR: /app/RVC-discord
+      RVC_DISCORD_PYTHON: /usr/bin/python3.9
+      RVC_MODEL_NAME: PeterGriffin
+    volumes:
+      - ./RVC-discord/song_output:/app/RVC-discord/song_output
