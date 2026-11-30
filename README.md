@@ -57,6 +57,12 @@ Copy `.env.example` to `.env`. Add your Discord bot token, and set
 extracted bundle. `RVC_DISCORD_PYTHON` can remain blank; it defaults to
 `.venv\Scripts\python.exe` inside that RVC folder. Keep `.env` private.
 
+In the Discord Developer Portal, open your application's **Bot** settings and
+enable **Message Content Intent** and **Server Members Intent** under
+**Privileged Gateway Intents**. Save the changes and restart the bot. Without
+Message Content Intent, prefix commands and audio attachments may be ignored;
+the bot also requests Server Members Intent when it connects.
+
 Open the extracted folder in VS Code and select its `.venv\Scripts\python.exe`
 as the bot interpreter. Start the bot from PowerShell:
 
@@ -68,6 +74,9 @@ Use `!play <YouTube URL>` in Discord. Conversion is offline and may take
 several minutes; the bot reports stages and estimated progress and times out
 after 45 minutes. Stop any other instance using the same bot token before
 starting this one.
+
+You can also upload a `.mp3` or `.wav` file in a server text channel; it will
+be queued and converted like a YouTube link. Uploads are limited to 25 MiB.
 
 Use `!queue` to see which songs are playing, converting, or waiting to be
 converted or played. Use `!skip` to skip the current song, or `!stop` to stop
@@ -89,6 +98,14 @@ build and start the bot:
 
 ```powershell
 docker compose up --build -d
+docker compose logs -f peter-griffin-bot
+```
+
+The bot code is copied into the Docker image, not mounted live. After changing
+`bot.py`, rebuild and recreate the container from this folder:
+
+```powershell
+docker compose up --build --force-recreate -d
 docker compose logs -f peter-griffin-bot
 ```
 

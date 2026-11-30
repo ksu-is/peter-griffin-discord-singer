@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,8 @@ NGGYU_AUDIO_FILE = (
     / "Peter Griffin__Rick_Astley___Never_Gonna_Give_You_Up__Official_Video___4K_Remaster__vocals.wav"
 )
 RVC_CONVERSION_TIMEOUT_SECONDS = 2700
+MAX_AUDIO_ATTACHMENT_BYTES = 25 * 1024 * 1024
+SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".wav"}
 RVC_PROGRESS_UPDATE_INTERVAL_SECONDS = 5
 # Stage boundaries are estimates; actual stage durations vary by track.
 RVC_PROGRESS_STAGES = (
@@ -207,8 +210,10 @@ class RVCError(Exception):
 class RVCQueueItem:
     message: discord.Message
     response: discord.Message
-    url: str
+    input_source: str
+    display_name: str
     voice_channel: discord.VoiceChannel
+    local_audio: Optional[Path] = None
     converted_audio: Optional[Path] = None
     generation: int = 0
 
@@ -233,6 +238,15 @@ class GuildPlaybackState:
 
 
 guild_playback_states = {}
+
+
+def cleanup_uploaded_audio(path):
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Could not remove temporary audio upload {path}: {error!r}")
 
 
 def get_rvc_settings():
@@ -284,7 +298,7 @@ def get_rvc_process_environment():
     return process_env
 
 
-async def convert_youtube_with_rvc(url, progress_message):
+async def convert_audio_with_rvc(input_source, progress_message):
     rvc_root, python_path, model_name = get_rvc_settings()
     main_script = rvc_root / "src" / "main.py"
     model_dir = rvc_root / "rvc_models" / model_name
@@ -313,16 +327,18 @@ async def convert_youtube_with_rvc(url, progress_message):
             + ", ".join(missing_assets)
             + ". Run src/download_models.py in the RVC-discord folder."
         )
-    normalized_url = normalize_youtube_url(url)
+    normalized_url = normalize_youtube_url(input_source)
     if normalized_url is not None:
-        url = normalized_url
+        input_source = normalized_url
+    elif not Path(input_source).is_file():
+        raise RVCError("The uploaded audio file is no longer available.")
 
     command = [
         str(python_path),
         "-u",
         str(main_script),
         "-i",
-        url,
+        input_source,
         "-dir",
         model_name,
         "-p",
@@ -551,8 +567,8 @@ async def convert_guild_queue(guild, state):
                 content="Converting this track with the Peter Griffin RVC model..."
             )
             async with RVC_CONVERSION_LOCK:
-                item.converted_audio = await convert_youtube_with_rvc(
-                    item.url, item.response
+                item.converted_audio = await convert_audio_with_rvc(
+                    item.input_source, item.response
                 )
             if item.generation != state.playback_generation:
                 await item.response.edit(content="Cancelled because `!stop` was used.")
@@ -575,6 +591,7 @@ async def convert_guild_queue(guild, state):
         finally:
             if state.current_conversion is item:
                 state.current_conversion = None
+            cleanup_uploaded_audio(item.local_audio)
             state.conversion_queue.task_done()
 
 
@@ -721,16 +738,63 @@ async def monitor_guild_voice(guild, state):
         state.alone_since = None
 
 
-async def play_from_message(message, url):
+async def get_voice_channel_from_message(message, server_prompt, voice_prompt):
     guild = message.guild
     member = message.author
     if guild is None or not isinstance(member, discord.Member):
-        await message.reply("Use `!play` in a server.")
-        return
+        await message.reply(server_prompt)
+        return None
 
     voice_state = member.voice
     if voice_state is None or voice_state.channel is None:
-        await message.reply("Join a voice channel first, then use `!play`.")
+        await message.reply(voice_prompt)
+        return None
+
+    return voice_state.channel
+
+
+async def queue_audio_from_message(
+    message,
+    input_source,
+    display_name,
+    voice_channel,
+    local_audio=None,
+):
+    state = get_guild_playback_state(message.guild)
+    generation = state.playback_generation
+    enqueued = False
+    item = None
+    try:
+        response = await message.reply(
+            "Your track was added to the queue. Conversion will run while other "
+            "tracks are playing."
+        )
+        item = RVCQueueItem(
+            message=message,
+            response=response,
+            input_source=input_source,
+            display_name=display_name,
+            voice_channel=voice_channel,
+            local_audio=local_audio,
+            generation=generation,
+        )
+        state.waiting_to_convert.append(item)
+        await state.conversion_queue.put(item)
+        enqueued = True
+    finally:
+        if not enqueued:
+            if item is not None and item in state.waiting_to_convert:
+                state.waiting_to_convert.remove(item)
+            cleanup_uploaded_audio(local_audio)
+
+
+async def play_from_message(message, url):
+    voice_channel = await get_voice_channel_from_message(
+        message,
+        "Use `!play` in a server.",
+        "Join a voice channel first, then use `!play`.",
+    )
+    if voice_channel is None:
         return
 
     if not is_youtube_url(url):
@@ -738,27 +802,68 @@ async def play_from_message(message, url):
         return
     url = normalize_youtube_url(url)
 
-    state = get_guild_playback_state(guild)
-    generation = state.playback_generation
-    response = await message.reply(
-        "Your track was added to the queue. Conversion will run while other "
-        "tracks are playing."
+    await queue_audio_from_message(message, url, url, voice_channel)
+
+
+async def queue_audio_attachment(message, attachment, voice_channel):
+    extension = Path(attachment.filename).suffix.casefold()
+    if extension not in SUPPORTED_AUDIO_EXTENSIONS:
+        await message.reply("Only `.mp3` and `.wav` files are supported.")
+        return
+
+    if attachment.size > MAX_AUDIO_ATTACHMENT_BYTES:
+        await message.reply(
+            "Audio uploads must be 25 MiB or smaller. Please upload a shorter "
+            "or compressed file."
+        )
+        return
+
+    local_audio = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="peter-griffin-",
+            suffix=extension,
+            delete=False,
+        ) as temporary_file:
+            local_audio = Path(temporary_file.name)
+
+        bytes_saved = await attachment.save(local_audio)
+        if bytes_saved != attachment.size:
+            raise OSError("The saved upload size did not match Discord's file size.")
+    except (discord.HTTPException, OSError) as error:
+        cleanup_uploaded_audio(local_audio)
+        print(f"Could not save uploaded audio: {error!r}")
+        await message.reply(
+            f"I couldn't save that audio upload ({type(error).__name__})."
+        )
+        return
+
+    await queue_audio_from_message(
+        message,
+        str(local_audio),
+        attachment.filename,
+        voice_channel,
+        local_audio=local_audio,
     )
-    item = RVCQueueItem(
-        message=message,
-        response=response,
-        url=url,
-        voice_channel=voice_state.channel,
-        generation=generation,
+
+
+async def play_audio_attachments_from_message(message, attachments):
+    voice_channel = await get_voice_channel_from_message(
+        message,
+        "Upload an audio file in a server.",
+        "Join a voice channel first, then upload an audio file.",
     )
-    state.waiting_to_convert.append(item)
-    await state.conversion_queue.put(item)
+    if voice_channel is None:
+        return
+
+    for attachment in attachments:
+        await queue_audio_attachment(message, attachment, voice_channel)
 
 
 def get_queue_item_label(item):
     if item.converted_audio is not None:
         return item.converted_audio.stem
-    return item.url
+    return item.display_name
 
 
 async def queue_from_message(message):
@@ -814,9 +919,15 @@ async def queue_from_message(message):
         chunk += f"\n{line}"
     chunks.append(chunk)
 
-    await message.reply(chunks[0])
+    await message.reply(
+        chunks[0],
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
     for chunk in chunks[1:]:
-        await message.channel.send(chunk)
+        await message.channel.send(
+            chunk,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 async def skip_from_message(message):
@@ -854,6 +965,7 @@ async def stop_from_message(message):
                     break
                 queue.task_done()
                 pending_items.append(item)
+                cleanup_uploaded_audio(item.local_audio)
         state.waiting_to_convert.clear()
         state.waiting_to_play.clear()
         state.current_ready_item = None
@@ -1056,6 +1168,12 @@ async def on_message(message):
         return
 
     command_parts = message.content.split(maxsplit=1)
+    audio_attachments = [
+        attachment
+        for attachment in message.attachments
+        if Path(attachment.filename).suffix.casefold()
+        in SUPPORTED_AUDIO_EXTENSIONS
+    ]
     if command_parts and command_parts[0].casefold() == "!testaudio":
         await play_test_tone(message)
         return
@@ -1094,9 +1212,21 @@ async def on_message(message):
 
     if command_parts and command_parts[0].casefold() == "!play":
         if len(command_parts) == 1:
-            await message.reply("Usage: `!play <YouTube URL>`")
+            if audio_attachments:
+                await play_audio_attachments_from_message(
+                    message,
+                    audio_attachments,
+                )
+            else:
+                await message.reply(
+                    "Usage: `!play <YouTube URL>` or attach an `.mp3`/`.wav` file."
+                )
         else:
             await play_from_message(message, command_parts[1].strip())
+        return
+
+    if audio_attachments:
+        await play_audio_attachments_from_message(message, audio_attachments)
         return
 
     content = message.content.casefold()
