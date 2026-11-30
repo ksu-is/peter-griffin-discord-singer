@@ -18,5 +18,6 @@
 - [X] **Step 2:** Merge the `RVC-discord` conversion pipeline with the standard `MusicBot` API loop. *(Assigned: Mason)*
 - [X] **Step 3:** Test voice-swapped audio streams inside a live Discord voice channel. *(Assigned: Mason)*
 - [X] **Step 4:** Deploy and verify bot stability on the server. *(Assigned: Mason)*
-- [ ] **Step 5:** Add different functions to the bot to make more usability, like skip or clear queue. *(Assigned: Mason)*
-- [ ] **Step 6:** Add a music player that updates within the discord text channel to show you current updates on the queue and song. *(Assigned: Mason)*
+- [X] **Step 5:** Add different functions to the bot to make more usability, like skip or clear queue. *(Assigned: Mason)*
+- [X] **Step 6:** Add a secondary way to give music files instead of just relying on YouTube. *(Assigned: Mason)*
+- [ ] **Step 7:** Add a music player that updates within the discord text channel to show you current updates on the queue and song. *(Assigned: Mason)*
